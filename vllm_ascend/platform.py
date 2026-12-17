@@ -1448,6 +1448,31 @@ def _validate_direct_reload_config(vllm_config: VllmConfig, ascend_config: Ascen
         )
 
 
+def _validate_kimi_k31_hisparse(vllm_config: VllmConfig) -> None:
+    """Reject a Kimi K3.1 HiSparse C8 setup before the weights are loaded.
+
+    This mirrors the C8 check in ``AscendHiSparseImpl``, which otherwise fails
+    after the weights have loaded. It is the only check here on purpose: the
+    indexer keeps its own native page size, so the model block size is not
+    restricted, and DCP is limited where the HiSparse attention is created.
+    """
+    attention_config = getattr(vllm_config, "attention_config", None)
+    if getattr(attention_config, "hisparse_config", None) is None:
+        return
+    model_config = vllm_config.model_config
+    hf_config = getattr(model_config, "hf_config", None)
+    if getattr(hf_config, "model_type", None) != "kimi_k31":
+        return
+    kv_dtype = str(vllm_config.cache_config.cache_dtype).rsplit(".", 1)[-1]
+    if kv_dtype not in ("int8", "fp8", "float8_e4m3fn"):
+        return
+    # The C8 row is [INT8/E4M3FN NoPE 512, BF16 RoPE 64, FP32 scales].
+    for config in (hf_config, getattr(model_config, "hf_text_config", None)):
+        if (getattr(config, "kv_lora_rank", None), getattr(config, "qk_rope_head_dim", None)) == (512, 64):
+            return
+    raise ValueError("Kimi K3.1 HiSparse with a C8 KV cache requires kv_lora_rank=512 and qk_rope_head_dim=64")
+
+
 def _check_ascend_config(vllm_config: VllmConfig, ascend_config) -> None:
     """Validate Ascend-specific options.
 
@@ -1464,6 +1489,7 @@ def _check_ascend_config(vllm_config: VllmConfig, ascend_config) -> None:
         and ascend_config.sparse_kv_offload_config.enabled
     ):
         raise ValueError("Sparse KV offload cannot be combined with HiSparse")
+    _validate_kimi_k31_hisparse(vllm_config)
 
     additional_config = vllm_config.additional_config
     if additional_config is None:

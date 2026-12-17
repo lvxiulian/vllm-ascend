@@ -8,7 +8,7 @@ import numpy as np
 import numpy.typing as npt
 import pytest
 import torch
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheTensor, MLAAttentionSpec
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheTensor, MLAAttentionSpec, SparseCacheRole
 
 from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.hisparse_pd import (
@@ -352,6 +352,98 @@ def test_memfabric_layout_validation_distinguishes_p_and_d():
     cache.kv_cache_groups.pop()
     with pytest.raises(ValueError, match="transfer groups"):
         validate_hisparse_pd_config(NS(is_kv_consumer=True), cache)
+
+
+def test_memfabric_layout_validation_allows_ordinary_recurrent_groups():
+    # Kimi K3.1 adds KDA state groups next to the HiSparse Host Source and Indexer.
+    cache = NS(
+        hisparse_host_num_blocks=32,
+        kv_cache_groups=[
+            NS(enable_kv_transfer=True, host_resident=True, role="hisparse_source"),
+            NS(enable_kv_transfer=True, host_resident=False, role="hisparse_indexer"),
+            NS(enable_kv_transfer=True, host_resident=False, role="default"),
+            NS(enable_kv_transfer=False, host_resident=False, role="hisparse_resident"),
+        ],
+    )
+    validate_hisparse_pd_config(NS(is_kv_consumer=True), cache)
+    cache.kv_cache_groups[3].enable_kv_transfer = True
+    with pytest.raises(ValueError, match="transfer groups"):
+        validate_hisparse_pd_config(NS(is_kv_consumer=True), cache)
+
+
+@pytest.mark.parametrize("prefill_stride", [16, 12])
+def test_pull_reads_kernel_pages_from_wider_prefill_pages(prefill_stride):
+    # One Host page is 2 rows of 3 bytes. Each P page holds two of them.
+    thread, remote = pull_layout()
+    remote.block_lens = [[12]]
+    remote.block_strides = [[prefill_stride]]
+    remote.block_shapes = [[(2, 2, 3)]]
+    remote.block_size_scales = [[2]]
+    remote.metadata_by_pcp_rank[0].metadata_by_tp_rank[0].kv_caches_base_addr = [[1000]]
+    local: list[npt.NDArray[np.uint64]] = []
+    peer: list[npt.NDArray[np.uint64]] = []
+    sizes: list[npt.NDArray[np.uint64]] = []
+
+    if prefill_stride == 12:
+        entries = [("r", [1, 2, 3], [3, 4, 5])]
+        expected = ([106], [1018], [18])
+    else:
+        entries = [("r", [1, 2, 4, 5], [3, 4, 5, 7])]
+        expected = ([106, 112, 124, 130], [1022, 1032, 1038, 1054], [6, 6, 6, 6])
+    thread._append_spec_transfer_addresses(0, 0, 0, 1, 2, 1, {(0, 0): entries}, remote, local, peer, sizes)
+
+    assert _flatten_chunks(local, peer, sizes) == expected
+
+
+@pytest.mark.parametrize("flat", [False, True])
+def test_pull_copies_a_flat_c8_slot_without_splitting_rope(flat):
+    # A C8 row is [INT8 NoPE 512, BF16 RoPE 64, FP32 scales]: wider than NoPE + RoPE.
+    thread, remote = pull_layout()
+    spec = MLAAttentionSpec(
+        block_size=128,
+        num_kv_heads=1,
+        head_size=656,
+        dtype=torch.int8,
+        cache_role=SparseCacheRole.SPARSE,
+    )
+    page_bytes = spec.page_size_bytes
+    thread.kv_cache_specs = [spec]
+    thread.kv_caches_base_addr = [[100]]
+    thread.block_lens = [[page_bytes]]
+    thread.block_strides = [[page_bytes]]
+    thread.model_config = NS(hf_text_config=NS(kv_lora_rank=512, qk_rope_head_dim=64))
+    remote.block_lens = [[6 * page_bytes]]
+    remote.block_strides = [[6 * page_bytes]]
+    remote.block_shapes = [[(6 * page_bytes,)]] if flat else [[(6, 128, 1, 656)]]
+    remote.block_size_scales = [[6]]
+    remote.metadata_by_pcp_rank[0].metadata_by_tp_rank[0].kv_caches_base_addr = [[1000]]
+    local: list[npt.NDArray[np.uint64]] = []
+    peer: list[npt.NDArray[np.uint64]] = []
+    sizes: list[npt.NDArray[np.uint64]] = []
+
+    thread._append_spec_transfer_addresses(
+        0, 0, 0, 1, 2, 1, {(0, 0): [("r", [0, 1, 2], [3, 4, 5])]}, remote, local, peer, sizes
+    )
+
+    assert _flatten_chunks(local, peer, sizes) == ([100], [1000 + 3 * page_bytes], [3 * page_bytes])
+
+
+def test_push_writes_kernel_pages_from_wider_prefill_pages():
+    # Each P page holds two Host pages of two rows. Each row is two bytes.
+    prefill = ctypes.create_string_buffer(64)
+    host = ctypes.create_string_buffer(64)
+    base, host_base = ctypes.addressof(prefill), ctypes.addressof(host)
+    req = NS(local_block_ids=[1, 2, 3], remote_block_ids=[5, 6, 7], start_token=0, end_token=6)
+
+    sources, destinations, lengths = _MemFabricPushWorker._host_write_addresses(
+        [req], 2, [(base, 8, 2, 0)], 2, host_base, 4, scale=2
+    )
+
+    assert (sources, destinations, lengths) == (
+        [base + offset for offset in (4, 6, 8, 10, 12, 14)],
+        [host_base + offset for offset in (20, 22, 24, 26, 28, 30)],
+        [2] * 6,
+    )
 
 
 @pytest.mark.parametrize(

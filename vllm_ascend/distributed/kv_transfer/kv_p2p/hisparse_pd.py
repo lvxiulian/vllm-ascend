@@ -39,9 +39,35 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
     as_kv_cache_tensors,
 )
 from vllm_ascend.distributed.kv_transfer.utils.utils import as_uint64_transfer_array
+from vllm_ascend.hisparse.binding import is_hisparse_c8_source_spec
 from vllm_ascend.utils import get_kv_cache_tensor_layers
 
 WriteAddresses = tuple[list[int], list[int], list[int]]
+
+
+def _kernel_scale(metadata, index: int) -> int:
+    """Return how many kernel pages one logical page of ``metadata`` holds.
+
+    Mooncake pairs Prefill and Decode by kernel page. A side whose logical page
+    holds several kernel pages publishes that count in ``block_size_scales``.
+    """
+    scales = getattr(metadata, "block_size_scales", None)
+    if not scales:
+        return 1
+    scale = scales[index][0] if isinstance(scales[index], (list, tuple)) else scales[index]
+    return int(scale) if scale else 1
+
+
+def _kernel_page_address(page_id, scale: int, base: int, stride: int, page_bytes: int) -> int:
+    """Address one kernel page inside the logical pages of one endpoint.
+
+    Kernel pages of one logical page are consecutive row groups, so the byte
+    offset inside that page is ``page_id % scale`` Host pages.
+    """
+    if scale == 1:
+        return base + page_id * stride
+    page, offset = divmod(int(page_id), scale)
+    return base + page * stride + offset * page_bytes
 
 
 def _contiguous_page_ranges(
@@ -188,7 +214,11 @@ class _HiSparsePullThread(MooncakePullRecvingThread):
         local_base = self.kv_caches_base_addr[local_index][0]
         local_stride = self.block_strides[local_index][0]
         page_bytes = spec.block_size * row_bytes
-        can_coalesce = len(components) == 1 and local_stride == components[0][1] == page_bytes
+        # Entries pair kernel pages. A Prefill page may hold several of them
+        # (Kimi K3.1 pairs each MLA page with a KDA checkpoint), so consecutive
+        # kernel pages join only when both sides store dense token-major rows.
+        scale = _kernel_scale(remote_metadata, remote_index)
+        can_coalesce = len(components) == 1 and local_stride == page_bytes and components[0][1] == page_bytes * scale
         local_dsts: list[int] = []
         remote_srcs: list[int] = []
         lengths: list[int] = []
@@ -198,13 +228,12 @@ class _HiSparsePullThread(MooncakePullRecvingThread):
                     raise ValueError("HiSparse Pull requires matching local and remote block counts")
                 if not local_blocks:
                     continue
-                remote_base, remote_stride, _, _ = components[0]
                 self._append_block_transfer_addresses(
                     _contiguous_page_ranges(local_blocks, remote_blocks),
                     local_base,
-                    remote_base,
+                    components[0][0],
                     local_stride,
-                    remote_stride,
+                    page_bytes,
                     page_bytes,
                     local_chunks,
                     remote_chunks,
@@ -214,7 +243,15 @@ class _HiSparsePullThread(MooncakePullRecvingThread):
             for local_block, remote_block in zip(local_blocks, remote_blocks, strict=True):
                 local_page = local_base + local_block * local_stride
                 if self._append_host_page_reads(
-                    local_page, remote_block, components, spec.block_size, row_bytes, local_dsts, remote_srcs, lengths
+                    local_page,
+                    remote_block,
+                    components,
+                    spec.block_size,
+                    row_bytes,
+                    local_dsts,
+                    remote_srcs,
+                    lengths,
+                    scale,
                 ):
                     pages_to_reorder[local_page] = (spec.block_size, row_bytes, components[0][2])
         if lengths:
@@ -224,10 +261,16 @@ class _HiSparsePullThread(MooncakePullRecvingThread):
 
     @staticmethod
     def _append_host_page_reads(
-        local_page, remote_block, components, tokens_per_page, row_bytes, local_dsts, remote_srcs, lengths
+        local_page, remote_block, components, tokens_per_page, row_bytes, local_dsts, remote_srcs, lengths, scale=1
     ):
         remote_pages = [
-            (base + remote_block * stride, token_bytes, row_offset)
+            (
+                _kernel_page_address(
+                    remote_block, scale, base, stride, tokens_per_page * token_bytes
+                ),
+                token_bytes,
+                row_offset,
+            )
             for base, stride, token_bytes, row_offset in components
         ]
         # MemFabric READ accepts local destinations before remote sources.
@@ -289,20 +332,37 @@ def _mla_components(
     spec: AttentionSpec,
     model_config: ModelConfig | None,
 ) -> tuple[int, list[tuple[int, int, int, int]]]:
+    """Describe P's MLA components and their offsets within a D Host row.
+
+    ``tokens`` and ``page_bytes`` describe one Host kernel page. P publishes
+    whole logical pages, which may hold several kernel pages.
+    """
     sizes = source.block_lens[index]
     strides = source.block_strides[index]
+    scale = _kernel_scale(source, index)
     if len(bases) == 1 and len(source.block_shapes[index][0]) == 1:
-        # Component-major MLA is advertised as one flat slot.
-        if model_config is None:
-            raise ValueError("HiSparse requires a model configuration to unpack a flat MLA slot")
-        hf = model_config.hf_text_config
-        latent_bytes = tokens * hf.kv_lora_rank * spec.dtype.itemsize
-        rope_bytes = tokens * hf.qk_rope_head_dim * spec.dtype.itemsize
-        if latent_bytes + rope_bytes > sizes[0]:
-            raise ValueError("P MLA slot is smaller than its NoPE/RoPE payload")
-        bases = [bases[0], bases[0] + latent_bytes]
-        sizes = [latent_bytes, rope_bytes]
-        strides = [strides[0], strides[0]]
+        if sizes == [page_bytes * scale] and is_hisparse_c8_source_spec(spec):
+            # An INT8 C8 slot as wide as the Host pages already holds packed
+            # [NoPE, RoPE, scales] rows. Copy it instead of splitting NoPE/RoPE,
+            # whose payload is narrower than the C8 row.
+            pass
+        else:
+            # Component-major MLA is advertised as one flat slot.
+            if model_config is None:
+                raise ValueError("HiSparse requires a model configuration to unpack a flat MLA slot")
+            hf = model_config.hf_text_config
+            latent_bytes = tokens * hf.kv_lora_rank * spec.dtype.itemsize
+            rope_bytes = tokens * hf.qk_rope_head_dim * spec.dtype.itemsize
+            if latent_bytes + rope_bytes > sizes[0]:
+                raise ValueError("P MLA slot is smaller than its NoPE/RoPE payload")
+            if scale != 1:
+                raise ValueError("HiSparse requires a component-major P MLA slot to span exactly one Host page")
+            bases = [bases[0], bases[0] + latent_bytes]
+            sizes = [latent_bytes, rope_bytes]
+            strides = [strides[0], strides[0]]
+    elif scale > 1 and any(size % scale for size in sizes):
+        raise ValueError(f"HiSparse MLA component sizes {sizes} must each split into {scale} kernel pages")
+    sizes = [size // scale for size in sizes]
 
     total_bytes = sum(sizes)
     if total_bytes != page_bytes:
@@ -481,7 +541,13 @@ class _MemFabricPushWorker(_MemFabricTransport, MooncakePushConnectorWorker):
                 self.vllm_config.model_config,
             )
             src, dst, sizes = self._host_write_addresses(
-                batch.requests, tokens, components, row_bytes, remote_bases[0], pp.block_strides[remote_index][0]
+                batch.requests,
+                tokens,
+                components,
+                row_bytes,
+                remote_bases[0],
+                pp.block_strides[remote_index][0],
+                scale=_kernel_scale(local, local_index),
             )
         return np.asarray(src, dtype=np.uint64), np.asarray(dst, dtype=np.uint64), np.asarray(sizes, dtype=np.uint64)
 
@@ -493,19 +559,20 @@ class _MemFabricPushWorker(_MemFabricTransport, MooncakePushConnectorWorker):
         row_bytes: int,
         host_base: int,
         host_stride: int,
+        scale: int = 1,
     ) -> WriteAddresses:
         """Write only the valid part of each page directly into token-major Host Source."""
         addresses: WriteAddresses = ([], [], [])
         sources, destinations, lengths = addresses
         for req in requests:
-            if len(components) == 1:
+            if len(components) == 1 and scale == 1:
                 base, stride, _, _ = components[0]
                 _append_page_writes(req, tokens, (base, stride), (host_base, host_stride), (row_bytes,), addresses)
                 continue
             for local_id, remote_id, start, stop in _push_pages(req, tokens):
                 host_page = host_base + remote_id * host_stride
                 for base, stride, width, offset in components:
-                    source_page = base + local_id * stride
+                    source_page = _kernel_page_address(local_id, scale, base, stride, tokens * width)
                     for row in range(start, stop):
                         sources.append(source_page + row * width)
                         destinations.append(host_page + row * row_bytes + offset)
@@ -661,7 +728,16 @@ def validate_hisparse_pd_config(transfer, kv_cache_config: KVCacheConfig) -> Non
         if kv_cache_config.hisparse_host_num_blocks is None:
             raise ValueError("Mooncake memfabric consumer requires HiSparse Host Source")
         transferable = [group for group in kv_cache_config.kv_cache_groups if group.enable_kv_transfer]
-        if len(transferable) != 2 or not transferable[0].host_resident or transferable[1].role != "hisparse_indexer":
+        sources = [group for group in transferable if group.host_resident]
+        indexers = [group for group in transferable if group.role == "hisparse_indexer"]
+        # Other transferable groups hold no sparse rows and use the ordinary
+        # Mooncake path. Kimi K3.1 contributes its recurrent KDA state groups.
+        ordinary = [group for group in transferable if not group.host_resident and group.role != "hisparse_indexer"]
+        if (
+            len(sources) != 1
+            or len(indexers) != 1
+            or any(str(getattr(group.role, "value", group.role)).startswith("hisparse") for group in ordinary)
+        ):
             raise ValueError("Mooncake memfabric requires Host Source and NPU Indexer transfer groups")
     elif kv_cache_config.hisparse_host_num_blocks is not None:
         raise ValueError("Mooncake memfabric producer must use ordinary Prefill KV")
